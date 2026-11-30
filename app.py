@@ -1,3 +1,4 @@
+from rateio_rm import leitura, dados_nf, dados_boleto, planilha
 from datetime import datetime
 from decimal import Decimal
 from email.message import EmailMessage
@@ -86,23 +87,13 @@ def texto(data):
 
 
 def sugestoes(body, nf):
-    t = texto(nf)
-    if not t.strip() and shutil.which('tesseract'):
-        with fitz.open(stream=nf, filetype='pdf') as doc:
-            page = doc[0]
-            img = page.get_pixmap(matrix=fitz.Matrix(2000/page.rect.height, 2000/page.rect.height))
-            result = subprocess.run(['tesseract','stdin','stdout','--psm','6'], input=img.tobytes('png'),
-                                    capture_output=True, timeout=40)
-            t = result.stdout.decode('utf8', errors='replace')
-    def achar(p, src):
-        m = re.search(p, src, re.I)
-        return m.group(1) if m else ''
-    num = achar(r'Nota Fiscal Eletr[oô]nica.{0,40}?n[úu]mero\s+(\d+)', body)
-    emi = achar(r'com emiss[aã]o em\s+(\d{2}/\d{2}/\d{4})', body)
-    valor = achar(r'valor (?:total da (?:nota fiscal|nfs-e)|da opera[çc][aã]o\s*/\s*servi[çc]o)\s*[:\s]*(?:R\$\s*)?([\d.]+,\d{2}|\d+\.\d{2})', t)
-    if not valor:
-        valor = achar(r'valor da opera[^\n]{1,15}/\s*servi[^\n]{1,100}\n\s*R[$S]\s*([\d.]+,\d{2}|\d+\.\d{2})(?=\s|$)', t)
-    return num, emi, valor
+    return dados_nf(leitura(nf), body)
+
+
+@st.cache_data(show_spinner=False, persist=False, ttl=900)
+def sugestoes_sessao(sessao, pdf, boleto=False, corpo=''):
+    texto_pdf = leitura(pdf)
+    return dados_boleto(texto_pdf) if boleto else dados_nf(texto_pdf, corpo)
 
 
 def quadro(notas):
@@ -228,7 +219,14 @@ def importar_dados(uid, remetente, assunto, html, anexos):
         num,emi,v=sugestoes(body,nf)
         if num and emi and v:
             n=dict(numero=num,emissao=emi,valor=valor_decimal(v))
-            atomico(pasta/'previa.pdf',gerar_pdf(n,nf,[(pasta/p).read_bytes() for p in grupos['boleto']]))
+            docs = [(pasta/p).read_bytes() for p in grupos['boleto']]
+            parcelas = [dados_boleto(leitura(doc)) for doc in docs]
+            if all(venc and val for venc, val in parcelas):
+                try:
+                    previa = unir([nf, *docs, excel_pdf(planilha(n, parcelas))])
+                    atomico(pasta/'previa.pdf', previa)
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    pass
     atomico(pasta/'mensagem.json',json.dumps(meta,ensure_ascii=False).encode())
     if completo: atomico(pasta/'pronto.json',b'{}')
     return pasta
@@ -256,7 +254,7 @@ def converter_planilha_linux(data):
                         view.set('firstSheet', str(alvo))
                     conteudo = ElementTree.tostring(xml, encoding='utf-8', xml_declaration=True)
                 editado.writestr(parte, conteudo)
-        subprocess.run(['libreoffice', '-env:UserInstallation='+ (pasta/'perfil').as_uri(),
+        subprocess.run([shutil.which('libreoffice') or 'soffice', '-env:UserInstallation='+ (pasta/'perfil').as_uri(),
                         '--headless', '--convert-to', 'pdf:calc_pdf_Export', '--outdir',
                         str(pasta), str(planilha)], check=True, capture_output=True, timeout=90)
         pdf = planilha.with_suffix('.pdf')
@@ -307,12 +305,14 @@ def anexar_msg(f):
         return importar_dados(sha256(data).hexdigest(),msg.sender or '',msg.subject or '',html,[(a.longFilename or a.shortFilename or '',a.data) for a in msg.attachments])
 
 
-def incluir(n,pdf):
+def incluir(n,pdf,xlsx=None):
     destino=LOTE/n['numero']
     with tempfile.TemporaryDirectory(dir=LOTE.parent) as tmp:
         new=Path(tmp)/'nota'
         new.mkdir()
         (new/'documento.pdf').write_bytes(pdf)
+        if xlsx:
+            (new/'rateio.xlsx').write_bytes(xlsx)
         (new/'nota.json').write_text(json.dumps(n),encoding='utf8')
         if destino.exists(): raise ValueError('Esta NF já está no lote.')
         new.rename(destino)
@@ -341,7 +341,8 @@ def main():
         a,b,c=st.columns(3)
         f=a.file_uploader('1. Nota fiscal',type='pdf')
         bs=b.file_uploader('2. Boleto(s), na ordem desejada',type='pdf',accept_multiple_files=True)
-        arquivo_rateio=c.file_uploader('3. Rateio preenchido',type=['pdf','xlsx'])
+        with c.expander('Usar um rateio já preenchido (opcional)'):
+            arquivo_rateio=st.file_uploader('Rateio alternativo',type=['pdf','xlsx'])
         nf=f.getvalue() if f else None
         boletos=[x.getvalue() for x in bs]
     else:
@@ -373,18 +374,25 @@ def main():
                 boletos.extend(x.getvalue() for x in extras)
         else: st.info('Importe um arquivo .msg ou selecione Upload manual.')
 
-    if nf and boletos and (modo!='Upload manual' or arquivo_rateio):
+    if nf and boletos:
         try:
             if len(set([nf,*boletos]))!=len(boletos)+1: raise ValueError('O mesmo documento foi selecionado mais de uma vez.')
-            manual=modo=='Upload manual'
-            num,emi,v=sugestoes(body,nf)
+            manual=arquivo_rateio is not None
+            sessao = st.session_state.setdefault('chave_leitura', uuid4().hex)
+            num,emi,v=sugestoes_sessao(sessao,nf,corpo=body)
+            parcelas=[sugestoes_sessao(sessao,doc,boleto=True) for doc in boletos]
             key=sha256(nf+b''.join(boletos)+(arquivo_rateio.getvalue() if manual else b'')).hexdigest()
             with st.form(key):
                 c1,c2,c3=st.columns(3)
                 num=c1.text_input('Número da NF',num)
                 emi=c2.text_input('Emissão (DD/MM/AAAA)',emi)
                 v=c3.text_input('Valor total da NF'+(' (opcional)' if manual else ''),v)
-                venc=st.text_input('Vencimento(s) do boleto (opcional)')
+                campos = []
+                for i, (data, quantia) in enumerate(parcelas, 1):
+                    a,b = st.columns(2)
+                    campos.append((a.text_input(f'Vencimento do boleto {i}', data, key=f'{key}-v{i}'),
+                                   b.text_input(f'Valor do boleto {i}', quantia, key=f'{key}-q{i}')))
+                venc = ', '.join(data for data, _ in campos if data)
                 obs=st.text_input('Observações','RM - Suporte e Manutenção')
                 ok=st.checkbox('Conferi a nota e os documentos vinculados.')
                 gerar=st.form_submit_button('Vincular e incluir no lote',type='primary')
@@ -393,13 +401,23 @@ def main():
                 if emi or not manual: datetime.strptime(emi,'%d/%m/%Y')
                 valor=valor_decimal(v) if v or not manual else None
                 n=dict(numero=num,emissao=emi,obs=obs,vencimento=venc,total=moeda(valor) if valor else '')
+                xlsx=None
                 if manual:
                     r=arquivo_rateio.getvalue()
                     if arquivo_rateio.name.lower().endswith('.xlsx'): r=excel_pdf(r)
                     if r in [nf,*boletos]: raise ValueError('Selecione um rateio diferente da NF e dos boletos.')
                     pdf=unir([nf,*boletos,r])
-                else: pdf=gerar_pdf(dict(n,valor=valor),nf,boletos)
-                incluir(n,pdf)
+                else:
+                    parcelas = []
+                    for i, (data, quantia) in enumerate(campos, 1):
+                        try:
+                            datetime.strptime(data, '%d/%m/%Y')
+                            parcelas.append((data, moeda(valor_decimal(quantia))))
+                        except ValueError:
+                            raise ValueError(f'Confira o vencimento e o valor do boleto {i}.')
+                    xlsx=planilha(dict(n,valor=valor),parcelas)
+                    pdf=unir([nf,*boletos,excel_pdf(xlsx)])
+                incluir(n,pdf,xlsx)
                 st.success('NF '+num+' vinculada e disponível no lote.')
         except Exception as exc: st.error(str(exc))
 
@@ -411,6 +429,8 @@ def main():
             a,b=st.columns([4,1])
             p=LOTE/n['numero']
             a.download_button('Baixar NF '+n['numero']+' com boleto e rateio',(p/'documento.pdf').read_bytes(),'NF_'+n['numero']+'.pdf','application/pdf')
+            if (p/'rateio.xlsx').exists():
+                a.download_button('Baixar rateio em Excel da NF '+n['numero'],(p/'rateio.xlsx').read_bytes(),'Rateio_NF_'+n['numero']+'.xlsx')
             if b.button('Remover',key='del'+n['numero']): shutil.rmtree(p);st.rerun()
         st.download_button('Baixar e-mail do lote (.eml)',eml(notas),'Envio_Fiscal_TOTVS.eml','message/rfc822')
         if sys.platform == 'win32' and st.button('Abrir rascunho no Outlook'):

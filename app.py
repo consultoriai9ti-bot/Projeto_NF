@@ -1,23 +1,272 @@
 from datetime import datetime
 from decimal import Decimal
+from email.message import EmailMessage
+from email.utils import parseaddr
 from hashlib import sha256
-import json
+from html import escape
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
+from xml.etree import ElementTree
+from zipfile import ZipFile
+import json
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
-import fitz
+
+import pymupdf as fitz
 import streamlit as st
-from core import FILA, LOTE, eml, gerar_pdf, moeda, sugestoes, valor_decimal
-from entrada import importar_dados
+from bs4 import BeautifulSoup
+import requests
 
-st.set_page_config(page_title='Ellenco | Fiscal TOTVS',page_icon='📄',layout='wide')
-st.title('Notas fiscais TOTVS')
-LOTE.mkdir(parents=True,exist_ok=True)
-FILA.mkdir(parents=True,exist_ok=True)
+ROOT = Path(__file__).resolve().parent
+FILA = ROOT / 'dados' / 'entrada'
+LOTE = ROOT / 'dados' / 'lote'
+REMETENTE = 'wf@totvs.com.br'
+ASSUNTO = 'Notas fiscais TOTVS para conferência'
+USUARIOS = (3, 3, 6, 46, 10, 3, 4, 6, 2, 1, 6, 0, 6, 0, 20)
 
+
+def moeda(v):
+    return f'{v:,.2f}'.replace(',', '_').replace('.', ',').replace('_', '.')
+
+
+def valor_decimal(s):
+    s = str(s).strip().removeprefix('R$').strip()
+    if not re.fullmatch(r'(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}|\d+(?:\.\d{1,2})?', s):
+        raise ValueError('Informe um valor como 1.959,22.')
+    v = Decimal(s.replace('.', '').replace(',', '.') if ',' in s else s)
+    if v <= 0:
+        raise ValueError('O valor deve ser positivo.')
+    return v
+
+
+def rateio(v):
+    cents = int(v * 100)
+    total = sum(USUARIOS)
+    parts = [q*cents//total for q in USUARIOS]
+    order = sorted(range(len(parts)), key=lambda i: -(USUARIOS[i]*cents % total))
+    for i in order[:cents-sum(parts)]:
+        parts[i] += 1
+    return [Decimal(c)/100 for c in parts]
+
+
+def gerar_pdf(n, nf, boletos):
+    with fitz.open() as out:
+        for data in [nf, *boletos]:
+            with fitz.open(stream=data, filetype='pdf') as src:
+                if not src.is_pdf or src.needs_pass or not len(src):
+                    raise ValueError('PDF inválido ou protegido.')
+                out.insert_pdf(src)
+        page = out.new_page(width=595.32, height=841.92)
+        page.insert_image(page.rect, filename=str(ROOT/'modelo.png'))
+        def campo(x, y, s, direita=False):
+            size = 8
+            if direita:
+                x -= fitz.get_text_length(s, fontsize=size)
+            page.insert_text((x, y), s, fontsize=size)
+        campo(143, 165, n['numero'])
+        campo(143, 180, n['emissao'])
+        campo(501, 180, moeda(n['valor']), True)
+        for i, v in enumerate(rateio(n['valor'])):
+            campo(498, 237+i*14.27, moeda(v) if v else '-', True)
+        campo(498, 451.2, moeda(n['valor']), True)
+        campo(72, 580, datetime.now().strftime('%d/%m/%Y'))
+        return out.tobytes(deflate=True)
+
+
+def texto(data):
+    with fitz.open(stream=data, filetype='pdf') as doc:
+        if not doc.is_pdf or doc.needs_pass:
+            raise ValueError('Documento inválido ou protegido.')
+        return '\n'.join(page.get_text(sort=True) for page in doc)
+
+
+def sugestoes(body, nf):
+    t = texto(nf)
+    if not t.strip() and shutil.which('tesseract'):
+        with fitz.open(stream=nf, filetype='pdf') as doc:
+            page = doc[0]
+            img = page.get_pixmap(matrix=fitz.Matrix(2000/page.rect.height, 2000/page.rect.height))
+            result = subprocess.run(['tesseract','stdin','stdout','--psm','6'], input=img.tobytes('png'),
+                                    capture_output=True, timeout=40)
+            t = result.stdout.decode('utf8', errors='replace')
+    def achar(p, src):
+        m = re.search(p, src, re.I)
+        return m.group(1) if m else ''
+    num = achar(r'Nota Fiscal Eletr[oô]nica.{0,40}?n[úu]mero\s+(\d+)', body)
+    emi = achar(r'com emiss[aã]o em\s+(\d{2}/\d{2}/\d{4})', body)
+    valor = achar(r'valor (?:total da (?:nota fiscal|nfs-e)|da opera[çc][aã]o\s*/\s*servi[çc]o)\s*[:\s]*(?:R\$\s*)?([\d.]+,\d{2}|\d+\.\d{2})', t)
+    if not valor:
+        valor = achar(r'valor da opera[^\n]{1,15}/\s*servi[^\n]{1,100}\n\s*R[$S]\s*([\d.]+,\d{2}|\d+\.\d{2})(?=\s|$)', t)
+    return num, emi, valor
+
+
+def quadro(notas):
+    rows = ''.join('<tr>'+''.join('<td>'+escape(str(n[k]))+'</td>' for k in ('numero','emissao','vencimento','total','obs'))+'</tr>' for n in notas)
+    return '<p>Prezados, seguem as notas fiscais TOTVS com os boletos e rateios.</p><table border="1"><tr><th>NF</th><th>Emissão</th><th>Vencimento(s)</th><th>Valor da NF</th><th>Observações</th></tr>'+rows+'</table>'
+
+
+def eml(notas):
+    m = EmailMessage()
+    m['Subject'] = ASSUNTO
+    m.set_content('Seguem as notas fiscais TOTVS, com boletos e rateios.')
+    m.add_alternative(quadro(notas), subtype='html')
+    for n in notas:
+        p = LOTE/n['numero']/'documento.pdf'
+        m.add_attachment(p.read_bytes(), maintype='application', subtype='pdf', filename=f"NF_{n['numero']}.pdf")
+    return m.as_bytes()
+
+
+def mensagem_valida(remetente, assunto):
+    return parseaddr(remetente)[1].lower() == REMETENTE and bool(re.search(r'nota fiscal|faturamento', assunto, re.I))
+
+
+def atomico(path, data):
+    tmp = path.with_name('.' + uuid4().hex)
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def tipo(s):
+    if re.search(r'\bpix\b|\brps\b|guia de atendimento', s, re.I):
+        return ''
+    if re.search(r'boleto|parcela\s*\d+|recibo do (?:pagador|sacado)|ficha de compensa', s, re.I):
+        return 'boleto'
+    if re.search(r'danfse|danfs-e|danfe|nota fiscal|\bnfs?-?e?\b', s.replace('_',' '), re.I):
+        return 'nf'
+    return ''
+
+
+def links(html):
+    soup = BeautifulSoup(html, 'html.parser')
+    result = []
+    for a in soup.select('a[href]'):
+        label = a.get_text(' ', strip=True)
+        classe = tipo(label)
+        if not classe and re.fullmatch(r'(?:clique\s+)?aqui', label, re.I):
+            # O texto logo após cada âncora distingue NF, RPS e guia.
+            trecho = ''
+            for sibling in a.next_siblings:
+                if getattr(sibling,'name',None) in ('a','br','p','div'):
+                    break
+                trecho += ' '+(sibling.get_text(' ',strip=True) if hasattr(sibling,'get_text') else str(sibling))
+                if len(trecho)>180: break
+            classe = tipo(trecho[:180])
+        item = (classe, a['href'].strip())
+        if classe and item not in result: result.append(item)
+    return result
+
+
+def baixar(url, nivel=0):
+    hosts = (ROOT/'dominios.txt').read_text(encoding='utf8').lower().splitlines()
+    for _ in range(5):
+        u = urlsplit(url)
+        if u.scheme!='https' or not u.hostname or u.username or u.password or u.port not in (443,None) or not any(u.hostname==h or u.hostname.endswith('.'+h) for h in hosts if h.strip()):
+            raise ValueError('Confira o domínio do documento ('+str(u.hostname)+') e, se autorizado, inclua-o em dominios.txt.')
+        with requests.get(url, allow_redirects=False, timeout=(8,25), stream=True) as r:
+            if r.is_redirect:
+                url=urljoin(url,r.headers['Location'])
+                continue
+            r.raise_for_status()
+            buf=bytearray()
+            for b in r.iter_content(65536):
+                buf.extend(b)
+                if len(buf)>35_000_000: raise ValueError('Documento excede 35 MB.')
+            if bytes(buf[:1024]).find(b'%PDF-')>=0:
+                texto(bytes(buf))
+                return bytes(buf)
+            if nivel==0:
+                soup=BeautifulSoup(bytes(buf),'html.parser')
+                candidatos=[a['href'] for a in soup.select('a[href]') if re.search(r'pdf|baixar|download|imprimir',a.get_text(' ',strip=True)+' '+a['href'],re.I)]
+                if len(set(candidatos))==1:
+                    return baixar(urljoin(url,candidatos[0]),1)
+            raise ValueError('Página sem PDF direto. Abra o link no Outlook e carregue o PDF na conferência.')
+    raise ValueError('Excesso de redirecionamentos.')
+
+
+def importar_dados(uid, remetente, assunto, html, anexos):
+    if not mensagem_valida(remetente, assunto): raise ValueError('O remetente ou assunto não corresponde a um faturamento da TOTVS.')
+    pasta=FILA/sha256(uid.encode()).hexdigest()
+    pasta.mkdir(parents=True,exist_ok=True)
+    if (pasta/'pronto.json').exists(): return pasta
+    body=BeautifulSoup(html,'html.parser').get_text(' ',strip=True)
+    erros=[]
+    grupos={'nf':[], 'boleto':[], 'outro':[]}
+    def salvar(k,b):
+        nome=k+'_'+sha256(b).hexdigest()[:20]+'.pdf'
+        if nome not in grupos[k]:
+            atomico(pasta/nome,b)
+            grupos[k].append(nome)
+    for nome,b in anexos:
+        if not nome.lower().endswith('.pdf'): continue
+        try:
+            k=tipo(nome) or tipo(texto(b)[:1600]) or 'outro'
+            salvar(k,b)
+        except Exception as e: erros.append(str(e))
+    destinos=links(html)
+    for k in ('nf','boleto'):
+        urls=[u for c,u in destinos if c==k]
+        if grupos[k] and (k=='nf' or len(urls)<=1): continue
+        for u in urls:
+            cache=pasta/('link_'+sha256(u.encode()).hexdigest())
+            try:
+                b=cache.read_bytes() if cache.exists() else baixar(u)
+                if not cache.exists(): atomico(cache,b)
+                salvar(k,b)
+            except Exception as e: erros.append(str(e))
+    meta=dict(assunto=assunto,corpo=body,arquivos=grupos,avisos=erros)
+    completo=len(grupos['nf'])==1 and bool(grupos['boleto']) and not erros and not grupos['outro']
+    if completo:
+        nf=(pasta/grupos['nf'][0]).read_bytes()
+        num,emi,v=sugestoes(body,nf)
+        if num and emi and v:
+            n=dict(numero=num,emissao=emi,valor=valor_decimal(v))
+            atomico(pasta/'previa.pdf',gerar_pdf(n,nf,[(pasta/p).read_bytes() for p in grupos['boleto']]))
+    atomico(pasta/'mensagem.json',json.dumps(meta,ensure_ascii=False).encode())
+    if completo: atomico(pasta/'pronto.json',b'{}')
+    return pasta
+
+def converter_planilha_linux(data):
+    # O Calc exporta as abas visíveis. Restrinja a exportação à aba do rateio.
+    with tempfile.TemporaryDirectory() as temp:
+        pasta = Path(temp)
+        planilha = pasta / 'rateio.xlsx'
+        with ZipFile(BytesIO(data)) as original, ZipFile(planilha, 'w') as editado:
+            for parte in original.infolist():
+                conteudo = original.read(parte)
+                if parte.filename == 'xl/workbook.xml':
+                    xml = ElementTree.fromstring(conteudo)
+                    abas = xml.findall('.//{*}sheets/{*}sheet')
+                    if not abas:
+                        raise ValueError('A planilha não contém abas.')
+                    view = xml.find('.//{*}workbookView')
+                    ativa = int(view.get('activeTab', '0')) if view is not None else 0
+                    alvo = next((i for i, a in enumerate(abas) if a.get('name') == 'Geral Usuários'), ativa)
+                    for i, aba in enumerate(abas):
+                        aba.set('state', 'visible' if i == alvo else 'hidden')
+                    if view is not None:
+                        view.set('activeTab', str(alvo))
+                        view.set('firstSheet', str(alvo))
+                    conteudo = ElementTree.tostring(xml, encoding='utf-8', xml_declaration=True)
+                editado.writestr(parte, conteudo)
+        subprocess.run(['libreoffice', '-env:UserInstallation='+ (pasta/'perfil').as_uri(),
+                        '--headless', '--convert-to', 'pdf:calc_pdf_Export', '--outdir',
+                        str(pasta), str(planilha)], check=True, capture_output=True, timeout=90)
+        pdf = planilha.with_suffix('.pdf')
+        if not pdf.exists():
+            raise ValueError('Não foi possível converter o rateio. Envie-o em PDF.')
+        return pdf.read_bytes()
 
 def excel_pdf(data):
+    if sys.platform != 'win32':
+        return converter_planilha_linux(data)
     import pythoncom
     from win32com.client import DispatchEx
     pythoncom.CoInitialize()
@@ -69,91 +318,108 @@ def incluir(n,pdf):
         new.rename(destino)
 
 
-modo=st.radio('Origem dos documentos',['E-mail da TOTVS','Upload manual'],horizontal=True)
-nf=None
-boletos=[]
-rateio=None
-body=''
-if modo=='Upload manual':
-    st.subheader('Vincular documentos')
-    a,b,c=st.columns(3)
-    f=a.file_uploader('1. Nota fiscal',type='pdf')
-    bs=b.file_uploader('2. Boleto(s), na ordem desejada',type='pdf',accept_multiple_files=True)
-    rateio=c.file_uploader('3. Rateio preenchido',type=['pdf','xlsx'])
-    nf=f.getvalue() if f else None
-    boletos=[x.getvalue() for x in bs]
-else:
-    st.subheader('Faturamentos recebidos')
-    st.caption('Abra Iniciar.bat no Windows para manter o monitor do Outlook em execução.')
-    if st.button('Atualizar lista'): st.rerun()
-    with st.expander('Importar uma mensagem salva'):
-        f=st.file_uploader('E-mail original',type='msg')
-        if f and st.button('Importar mensagem'):
-            try: anexar_msg(f);st.success('Mensagem processada.')
-            except Exception as exc: st.error(str(exc))
-    itens={p.parent:json.loads(p.read_text(encoding='utf8')) for p in sorted(FILA.glob('*/mensagem.json'),key=lambda p:p.stat().st_mtime,reverse=True)}
-    if itens:
-        pasta=st.selectbox('E-mail',list(itens),format_func=lambda p:itens[p]['assunto'])
-        meta=itens[pasta]
-        body=meta['corpo']
-        for aviso in meta['avisos']: st.warning(aviso)
-        g=meta['arquivos']
-        nomes=g['nf']+g['boleto']+g['outro']
-        if (pasta/'previa.pdf').exists(): st.download_button('Baixar prévia automática para conferência',(pasta/'previa.pdf').read_bytes(),'Previa_TOTVS.pdf')
-        escolha=st.selectbox('PDF da NF',['']+nomes,index=1 if g['nf'] else 0,key='n'+pasta.name)
-        bs=st.multiselect('PDFs de boleto',nomes,default=g['boleto'],key='b'+pasta.name)
-        nf=(pasta/escolha).read_bytes() if escolha else None
-        boletos=[(pasta/x).read_bytes() for x in bs]
-        with st.expander('Completar ou substituir os documentos'):
-            f=st.file_uploader('Substituir NF',type='pdf',key='nf'+pasta.name)
-            extras=st.file_uploader('Adicionar boletos',type='pdf',accept_multiple_files=True,key='bol'+pasta.name)
-            if f: nf=f.getvalue()
-            boletos.extend(x.getvalue() for x in extras)
-    else: st.info('Aguardando e-mails do monitor. Você também pode importar um .msg ou usar o upload manual.')
 
-if nf and boletos and (modo!='Upload manual' or rateio):
-    try:
-        if len(set([nf,*boletos]))!=len(boletos)+1: raise ValueError('O mesmo documento foi selecionado mais de uma vez.')
-        manual=modo=='Upload manual'
-        num,emi,v=sugestoes(body,nf)
-        key=sha256(nf+b''.join(boletos)+(rateio.getvalue() if manual else b'')).hexdigest()
-        with st.form(key):
-            c1,c2,c3=st.columns(3)
-            num=c1.text_input('Número da NF',num)
-            emi=c2.text_input('Emissão (DD/MM/AAAA)',emi)
-            v=c3.text_input('Valor total da NF'+(' (opcional)' if manual else ''),v)
-            venc=st.text_input('Vencimento(s) do boleto (opcional)')
-            obs=st.text_input('Observações','RM - Suporte e Manutenção')
-            ok=st.checkbox('Conferi a nota e os documentos vinculados.')
-            gerar=st.form_submit_button('Vincular e incluir no lote',type='primary')
-        if gerar:
-            if not ok or not re.fullmatch(r'\d{1,24}',num): raise ValueError('Confira os documentos e informe o número da NF.')
-            if emi or not manual: datetime.strptime(emi,'%d/%m/%Y')
-            valor=valor_decimal(v) if v or not manual else None
-            n=dict(numero=num,emissao=emi,obs=obs,vencimento=venc,total=moeda(valor) if valor else '')
-            if manual:
-                r=rateio.getvalue()
-                if rateio.name.lower().endswith('.xlsx'): r=excel_pdf(r)
-                if r in [nf,*boletos]: raise ValueError('Selecione um rateio diferente da NF e dos boletos.')
-                pdf=unir([nf,*boletos,r])
-            else: pdf=gerar_pdf(dict(n,valor=valor),nf,boletos)
-            incluir(n,pdf)
-            st.success('NF '+num+' vinculada e disponível no lote.')
-    except Exception as exc: st.error(str(exc))
+def main():
+    global FILA, LOTE
+    st.set_page_config(page_title='Ellenco | Fiscal TOTVS', page_icon='📄', layout='wide')
+    st.title('Notas fiscais TOTVS')
+    if sys.platform != 'win32':
+        if '_pasta_fiscal' not in st.session_state:
+            st.session_state['_pasta_fiscal'] = tempfile.TemporaryDirectory(prefix='fiscal_')
+        base = Path(st.session_state['_pasta_fiscal'].name)
+        FILA, LOTE = base/'entrada', base/'lote'
+        st.caption('Os documentos ficam nesta sessão. Baixe o lote antes de fechar a página.')
+    LOTE.mkdir(parents=True, exist_ok=True)
+    FILA.mkdir(parents=True, exist_ok=True)
+    modo=st.radio('Origem dos documentos',['Upload manual','E-mail da TOTVS'],horizontal=True)
+    nf=None
+    boletos=[]
+    arquivo_rateio=None
+    body=''
+    if modo=='Upload manual':
+        st.subheader('Vincular documentos')
+        a,b,c=st.columns(3)
+        f=a.file_uploader('1. Nota fiscal',type='pdf')
+        bs=b.file_uploader('2. Boleto(s), na ordem desejada',type='pdf',accept_multiple_files=True)
+        arquivo_rateio=c.file_uploader('3. Rateio preenchido',type=['pdf','xlsx'])
+        nf=f.getvalue() if f else None
+        boletos=[x.getvalue() for x in bs]
+    else:
+        st.subheader('Faturamentos recebidos')
+        st.caption('Importe a mensagem original (.msg) para buscar os documentos da TOTVS.' if sys.platform != 'win32' else 'O monitor local do Outlook verifica a pasta selecionada a cada minuto.')
+        if st.button('Atualizar lista'): st.rerun()
+        with st.expander('Importar uma mensagem salva'):
+            f=st.file_uploader('E-mail original',type='msg')
+            if f and st.button('Importar mensagem'):
+                try: anexar_msg(f);st.success('Mensagem processada.')
+                except Exception as exc: st.error(str(exc))
+        itens={p.parent:json.loads(p.read_text(encoding='utf8')) for p in sorted(FILA.glob('*/mensagem.json'),key=lambda p:p.stat().st_mtime,reverse=True)}
+        if itens:
+            pasta=st.selectbox('E-mail',list(itens),format_func=lambda p:itens[p]['assunto'])
+            meta=itens[pasta]
+            body=meta['corpo']
+            for aviso in meta['avisos']: st.warning(aviso)
+            g=meta['arquivos']
+            nomes=g['nf']+g['boleto']+g['outro']
+            if (pasta/'previa.pdf').exists(): st.download_button('Baixar prévia automática para conferência',(pasta/'previa.pdf').read_bytes(),'Previa_TOTVS.pdf')
+            escolha=st.selectbox('PDF da NF',['']+nomes,index=1 if g['nf'] else 0,key='n'+pasta.name)
+            bs=st.multiselect('PDFs de boleto',nomes,default=g['boleto'],key='b'+pasta.name)
+            nf=(pasta/escolha).read_bytes() if escolha else None
+            boletos=[(pasta/x).read_bytes() for x in bs]
+            with st.expander('Completar ou substituir os documentos'):
+                f=st.file_uploader('Substituir NF',type='pdf',key='nf'+pasta.name)
+                extras=st.file_uploader('Adicionar boletos',type='pdf',accept_multiple_files=True,key='bol'+pasta.name)
+                if f: nf=f.getvalue()
+                boletos.extend(x.getvalue() for x in extras)
+        else: st.info('Importe um arquivo .msg ou selecione Upload manual.')
 
-st.divider()
-st.subheader('Lote para o Fiscal')
-notas=[json.loads(p.read_text(encoding='utf8')) for p in sorted(LOTE.glob('*/nota.json'))]
-if notas:
-    for n in notas:
-        a,b=st.columns([4,1])
-        p=LOTE/n['numero']
-        a.download_button('Baixar NF '+n['numero']+' com boleto e rateio',(p/'documento.pdf').read_bytes(),'NF_'+n['numero']+'.pdf','application/pdf')
-        if b.button('Remover',key='del'+n['numero']): shutil.rmtree(p);st.rerun()
-    st.download_button('Baixar e-mail do lote (.eml)',eml(notas),'Envio_Fiscal_TOTVS.eml','message/rfc822')
-    if st.button('Abrir rascunho no Outlook'):
+    if nf and boletos and (modo!='Upload manual' or arquivo_rateio):
         try:
-            from outlook import rascunho
-            rascunho(notas)
+            if len(set([nf,*boletos]))!=len(boletos)+1: raise ValueError('O mesmo documento foi selecionado mais de uma vez.')
+            manual=modo=='Upload manual'
+            num,emi,v=sugestoes(body,nf)
+            key=sha256(nf+b''.join(boletos)+(arquivo_rateio.getvalue() if manual else b'')).hexdigest()
+            with st.form(key):
+                c1,c2,c3=st.columns(3)
+                num=c1.text_input('Número da NF',num)
+                emi=c2.text_input('Emissão (DD/MM/AAAA)',emi)
+                v=c3.text_input('Valor total da NF'+(' (opcional)' if manual else ''),v)
+                venc=st.text_input('Vencimento(s) do boleto (opcional)')
+                obs=st.text_input('Observações','RM - Suporte e Manutenção')
+                ok=st.checkbox('Conferi a nota e os documentos vinculados.')
+                gerar=st.form_submit_button('Vincular e incluir no lote',type='primary')
+            if gerar:
+                if not ok or not re.fullmatch(r'\d{1,24}',num): raise ValueError('Confira os documentos e informe o número da NF.')
+                if emi or not manual: datetime.strptime(emi,'%d/%m/%Y')
+                valor=valor_decimal(v) if v or not manual else None
+                n=dict(numero=num,emissao=emi,obs=obs,vencimento=venc,total=moeda(valor) if valor else '')
+                if manual:
+                    r=arquivo_rateio.getvalue()
+                    if arquivo_rateio.name.lower().endswith('.xlsx'): r=excel_pdf(r)
+                    if r in [nf,*boletos]: raise ValueError('Selecione um rateio diferente da NF e dos boletos.')
+                    pdf=unir([nf,*boletos,r])
+                else: pdf=gerar_pdf(dict(n,valor=valor),nf,boletos)
+                incluir(n,pdf)
+                st.success('NF '+num+' vinculada e disponível no lote.')
         except Exception as exc: st.error(str(exc))
-else: st.caption('O lote aparecerá aqui após a conferência.')
+
+    st.divider()
+    st.subheader('Lote para o Fiscal')
+    notas=[json.loads(p.read_text(encoding='utf8')) for p in sorted(LOTE.glob('*/nota.json'))]
+    if notas:
+        for n in notas:
+            a,b=st.columns([4,1])
+            p=LOTE/n['numero']
+            a.download_button('Baixar NF '+n['numero']+' com boleto e rateio',(p/'documento.pdf').read_bytes(),'NF_'+n['numero']+'.pdf','application/pdf')
+            if b.button('Remover',key='del'+n['numero']): shutil.rmtree(p);st.rerun()
+        st.download_button('Baixar e-mail do lote (.eml)',eml(notas),'Envio_Fiscal_TOTVS.eml','message/rfc822')
+        if sys.platform == 'win32' and st.button('Abrir rascunho no Outlook'):
+            try:
+                from outlook import rascunho
+                rascunho(notas)
+            except Exception as exc: st.error(str(exc))
+    else: st.caption('O lote aparecerá aqui após a conferência.')
+
+
+if __name__ == '__main__':
+    main()

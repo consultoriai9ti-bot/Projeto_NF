@@ -1,0 +1,44 @@
+STREAMLIT CLOUD
+Extraia o ZIP e publique seu conteúdo na raiz do repositório. Na configuração do aplicativo, selecione app.py. Use Python 3.11 ou 3.12. No modo manual, envie a NF e os boletos em PDF. O modelo de rateio está incluído. Para processar e-mails na nuvem, carregue a mensagem .msg. O monitor do Outlook e o rascunho pelo Outlook funcionam no Windows. O lote na nuvem é temporário por sessão.
+
+WINDOWS LOCAL
+ELLENCO | NOTAS FISCAIS TOTVS
+
+Extraia o ZIP inteiro em uma pasta de trabalho no Windows. Instale Python
+3.11 ou 3.12 com o iniciador py. Abra Iniciar.bat uma única vez. No primeiro
+uso, é necessária internet para instalar as dependências.
+
+AUTOMÁTICO
+No Outlook clássico, com a conta da Ellenco configurada, selecione a pasta
+onde chegam os faturamentos. Deixe a janela Monitor TOTVS aberta durante o
+uso. O painel pode ser fechado. A primeira busca inclui as últimas 24 horas.
+A consulta ocorre a cada minuto. Para trocar a pasta, feche o monitor, apague
+dados/monitor.json e inicie novamente. Mensagens antigas também podem ser
+importadas como .msg na tela.
+
+O monitor guarda os PDFs de wf@totvs.com.br. Usa os anexos disponíveis ou
+os links da NF e de Parcela no corpo da mensagem. Não acessa Pix ou RPS.
+Quando identifica os documentos, número, emissão e valor, prepara o PDF
+automaticamente. Use Atualizar lista para vê-lo. Se a página exigir login,
+captcha, ou não oferecer download reconhecido, complete os PDFs na tela.
+Domínios adicionais de cobrança devem ser conferidos antes de serem incluídos
+em dominios.txt, um domínio por linha. Não inclua encurtadores genéricos.
+
+PDFs com texto têm leitura automática. Para tentar ler também NFs digitalizadas,
+instale o Tesseract OCR com idioma inglês e tesseract.exe disponível no PATH.
+Confira sempre os dados sugeridos. Valores que não puderem ser lidos podem
+ser preenchidos na tela. O rateio usa as fórmulas da aba Totvs do modelo fornecido.
+
+UPLOAD MANUAL
+Envie a nota e um ou mais boletos em PDF. Confira os campos sugeridos e
+complete os que estiverem vazios. Cada boleto tem seu vencimento e valor.
+Marque a conferência e clique em Vincular e incluir no lote. Baixe o rateio
+em Excel ou o PDF com a nota, os boletos e o rateio. Para utilizar um rateio
+preenchido externamente, abra a opção correspondente antes da conferência.
+A geração de PDF a partir do Excel requer Excel no Windows ou LibreOffice
+Calc no Linux (incluído nas dependências para Streamlit Cloud).
+
+SAÍDA
+Baixe o PDF de cada nota, o e-mail .eml com o lote, ou abra um rascunho
+no Outlook. Preencha o destinatário e revise antes do envio. Os documentos
+ficam na subpasta dados. Remover uma NF do lote exclui sua cópia consolidada.

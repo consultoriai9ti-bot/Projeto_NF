@@ -7,7 +7,14 @@ import subprocess
 import unicodedata
 
 import pymupdf as fitz
-from openpyxl import load_workbook
+try:
+    from openpyxl import load_workbook
+except ModuleNotFoundError as erro:
+    if erro.name not in {'openpyxl', 'et_xmlfile'}:
+        raise
+    import sys
+    sys.path.insert(0, str(Path(__file__).with_name('bibliotecas_excel.zip')))
+    from openpyxl import load_workbook
 
 DATA = r'\d{2}/\d{2}/\d{4}'
 VALOR = r'(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}'
@@ -15,19 +22,19 @@ NUMERO = r'\d{1,24}'
 MODELO = Path(__file__).with_name('modelo_rateio.xlsx')
 
 
-def leitura(pdf):
+def leitura(pdf, forcar_ocr=False):
     with fitz.open(stream=pdf, filetype='pdf') as doc:
         if doc.needs_pass:
             raise ValueError('O PDF está protegido por senha.')
         partes = []
         for pagina in doc:
             texto = pagina.get_text(sort=True)
-            if not texto.strip() and shutil.which('tesseract'):
+            if (forcar_ocr or not texto.strip()) and shutil.which('tesseract'):
                 imagem = pagina.get_pixmap(dpi=180)
                 try:
                     proc = subprocess.run(['tesseract', 'stdin', 'stdout'],
                                           input=imagem.tobytes('png'), capture_output=True, timeout=45)
-                    if proc.returncode == 0:
+                    if proc.returncode == 0 and proc.stdout.strip():
                         texto = proc.stdout.decode('utf8', errors='replace')
                 except subprocess.TimeoutExpired:
                     pass
@@ -46,7 +53,7 @@ def campo(texto, rotulos, formato):
         achados = set()
         for i, linha in enumerate(linhas):
             for m in re.finditer(rotulo, linha):
-                separador = r'[ \t:#º°().-]*(?:r\$\s*)?'
+                separador = r'[ \t:#º°().=-]*(?:\(?r\$\)?[ \t:]*)?'
                 direto = re.match(separador + '(' + formato + r')(?![\d.,/])', linha[m.end():])
                 if direto:
                     achados.add(direto[1])
@@ -71,14 +78,14 @@ def dados_nf(texto, corpo=''):
                             r'\b(?:nf(?:s?-?e)?|nota fiscal(?: eletronica)?)\s*(?:n[º°.]|numero|nro\.?)?', r'\bnumero\b'], NUMERO)
     emissao = campo(texto, [r'data (?:e (?:hora|horario) )?(?:da?e? )?emissao(?: da (?:nfs-e|nota))?', r'\bemissao\b'], DATA)
     valor = campo(texto, [r'valor total da (?:nota(?: fiscal)?|nf(?:s?-?e)?)',
-                          r'valor da operacao\s*/\s*servico', r'valor (?:total )?dos servicos', r'\bvalor total\b'], VALOR)
+                          r'valor (?:total )?da nfs-?e', r'valor (?:bruto )?do servico', r'total (?:da nota|dos servicos)', r'valor da operacao\s*/\s*servico(?:s)?', r'valor (?:total )?dos servicos', r'\bvalor total\b'], VALOR)
     return (numero or campo(corpo,[r'nota fiscal eletronica.{0,40}?numero'], NUMERO),
             emissao or campo(corpo,[r'emissao em'], DATA), valor)
 
 
 def dados_boleto(texto):
     return (campo(texto,[r'(?:data (?:de |do )?)?vencimento\b'], DATA),
-            campo(texto,[r'valor (?:do )?documento', r'valor (?:do )?boleto', r'valor cobrado'], VALOR))
+            campo(texto,[r'valor (?:do )?(?:documento|titulo)', r'valor (?:do )?boleto', r'valor cobrado'], VALOR))
 
 
 def planilha(nota, parcelas):

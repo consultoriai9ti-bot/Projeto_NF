@@ -92,8 +92,13 @@ def sugestoes(body, nf):
 
 @st.cache_data(show_spinner=False, persist=False, ttl=900)
 def sugestoes_sessao(sessao, pdf, boleto=False, corpo=''):
-    texto_pdf = leitura(pdf)
-    return dados_boleto(texto_pdf) if boleto else dados_nf(texto_pdf, corpo)
+    def extrair(texto_pdf):
+        return dados_boleto(texto_pdf) if boleto else dados_nf(texto_pdf, corpo)
+    campos = extrair(leitura(pdf))
+    if all(campos) or not shutil.which('tesseract'):
+        return campos
+    segunda_leitura = extrair(leitura(pdf, forcar_ocr=True))
+    return tuple(original or alternativo for original, alternativo in zip(campos, segunda_leitura))
 
 
 def quadro(notas):
@@ -374,52 +379,60 @@ def main():
                 boletos.extend(x.getvalue() for x in extras)
         else: st.info('Importe um arquivo .msg ou selecione Upload manual.')
 
+    chave = None
     if nf and boletos:
         try:
-            if len(set([nf,*boletos]))!=len(boletos)+1: raise ValueError('O mesmo documento foi selecionado mais de uma vez.')
-            manual=arquivo_rateio is not None
-            sessao = st.session_state.setdefault('chave_leitura', uuid4().hex)
-            num,emi,v=sugestoes_sessao(sessao,nf,corpo=body)
-            parcelas=[sugestoes_sessao(sessao,doc,boleto=True) for doc in boletos]
-            key=sha256(nf+b''.join(boletos)+(arquivo_rateio.getvalue() if manual else b'')).hexdigest()
-            with st.form(key):
-                c1,c2,c3=st.columns(3)
-                num=c1.text_input('Número da NF',num)
-                emi=c2.text_input('Emissão (DD/MM/AAAA)',emi)
-                v=c3.text_input('Valor total da NF'+(' (opcional)' if manual else ''),v)
-                campos = []
-                for i, (data, quantia) in enumerate(parcelas, 1):
-                    a,b = st.columns(2)
-                    campos.append((a.text_input(f'Vencimento do boleto {i}', data, key=f'{key}-v{i}'),
-                                   b.text_input(f'Valor do boleto {i}', quantia, key=f'{key}-q{i}')))
-                venc = ', '.join(data for data, _ in campos if data)
-                obs=st.text_input('Observações','RM - Suporte e Manutenção')
-                ok=st.checkbox('Conferi a nota e os documentos vinculados.')
-                gerar=st.form_submit_button('Vincular e incluir no lote',type='primary')
-            if gerar:
-                if not ok or not re.fullmatch(r'\d{1,24}',num): raise ValueError('Confira os documentos e informe o número da NF.')
-                if emi or not manual: datetime.strptime(emi,'%d/%m/%Y')
-                valor=valor_decimal(v) if v or not manual else None
-                n=dict(numero=num,emissao=emi,obs=obs,vencimento=venc,total=moeda(valor) if valor else '')
-                xlsx=None
-                if manual:
-                    r=arquivo_rateio.getvalue()
-                    if arquivo_rateio.name.lower().endswith('.xlsx'): r=excel_pdf(r)
-                    if r in [nf,*boletos]: raise ValueError('Selecione um rateio diferente da NF e dos boletos.')
-                    pdf=unir([nf,*boletos,r])
+            documentos = [nf, *boletos]
+            if len(set(documentos)) != len(documentos):
+                raise ValueError('O mesmo PDF foi selecionado mais de uma vez.')
+            alternativo = arquivo_rateio.getvalue() if arquivo_rateio else None
+            chave = sha256(b''.join(sha256(doc).digest() for doc in [*documentos, alternativo or b''])).hexdigest()
+            if chave != st.session_state.get('removido'):
+                sessao = st.session_state.setdefault('chave_leitura', uuid4().hex)
+                num, emi, v = sugestoes_sessao(sessao, nf, corpo=body)
+                parcelas = [sugestoes_sessao(sessao, doc, boleto=True) for doc in boletos]
+                faltam = []
+                if not re.fullmatch(r'\d{1,24}', num):
+                    faltam.append('número da NF')
+                if not alternativo:
+                    for nome, dado in [('emissão da NF', emi), ('valor total da NF', v)]:
+                        if not dado:
+                            faltam.append(nome)
+                    for i, (data, quantia) in enumerate(parcelas, 1):
+                        if not data:
+                            faltam.append(f'vencimento do boleto {i}')
+                        if not quantia:
+                            faltam.append(f'valor do boleto {i}')
+                if faltam:
+                    raise ValueError('A leitura automática não identificou: '+', '.join(faltam)+'. Envie o PDF original ou uma cópia mais legível.')
+                registro = LOTE/num/'nota.json'
+                if registro.exists():
+                    existente = json.loads(registro.read_text(encoding='utf8'))
+                    if existente.get('origem') != chave:
+                        st.warning(f'A NF {num} já está no lote com outros documentos. Para usar os PDFs selecionados, remova a versão anterior abaixo.')
                 else:
-                    parcelas = []
-                    for i, (data, quantia) in enumerate(campos, 1):
-                        try:
-                            datetime.strptime(data, '%d/%m/%Y')
-                            parcelas.append((data, moeda(valor_decimal(quantia))))
-                        except ValueError:
-                            raise ValueError(f'Confira o vencimento e o valor do boleto {i}.')
-                    xlsx=planilha(dict(n,valor=valor),parcelas)
-                    pdf=unir([nf,*boletos,excel_pdf(xlsx)])
-                incluir(n,pdf,xlsx)
-                st.success('NF '+num+' vinculada e disponível no lote.')
-        except Exception as exc: st.error(str(exc))
+                    with st.spinner('Gerando o rateio e reunindo os documentos…'):
+                        valor = valor_decimal(v) if v else None
+                        nota = dict(numero=num, emissao=emi, obs='RM - Suporte e Manutenção',
+                                    vencimento=', '.join(d for d, _ in parcelas if d),
+                                    total=moeda(valor) if valor else '', origem=chave)
+                        xlsx = None
+                        if alternativo:
+                            if alternativo in documentos:
+                                raise ValueError('O rateio alternativo é igual à NF ou ao boleto.')
+                            complemento = excel_pdf(alternativo) if arquivo_rateio.name.lower().endswith('.xlsx') else alternativo
+                        else:
+                            for data, quantia in parcelas:
+                                datetime.strptime(data, '%d/%m/%Y')
+                                valor_decimal(quantia)
+                            xlsx = planilha(dict(nota, valor=valor), parcelas)
+                            complemento = excel_pdf(xlsx)
+                        incluir(nota, unir([*documentos, complemento]), xlsx)
+                    st.success(f'Rateio da NF {num} disponível no lote.')
+        except Exception as exc:
+            st.error(str(exc))
+    if chave != st.session_state.get('removido'):
+        st.session_state.pop('removido', None)
 
     st.divider()
     st.subheader('Lote para o Fiscal')
@@ -431,14 +444,18 @@ def main():
             a.download_button('Baixar NF '+n['numero']+' com boleto e rateio',(p/'documento.pdf').read_bytes(),'NF_'+n['numero']+'.pdf','application/pdf')
             if (p/'rateio.xlsx').exists():
                 a.download_button('Baixar rateio em Excel da NF '+n['numero'],(p/'rateio.xlsx').read_bytes(),'Rateio_NF_'+n['numero']+'.xlsx')
-            if b.button('Remover',key='del'+n['numero']): shutil.rmtree(p);st.rerun()
+            if b.button('Remover',key='del'+n['numero']):
+                if chave and n.get('origem') == chave:
+                    st.session_state['removido'] = chave
+                shutil.rmtree(p)
+                st.rerun()
         st.download_button('Baixar e-mail do lote (.eml)',eml(notas),'Envio_Fiscal_TOTVS.eml','message/rfc822')
         if sys.platform == 'win32' and st.button('Abrir rascunho no Outlook'):
             try:
                 from outlook import rascunho
                 rascunho(notas)
             except Exception as exc: st.error(str(exc))
-    else: st.caption('O lote aparecerá aqui após a conferência.')
+    else: st.caption('O lote aparecerá aqui após a leitura da NF e dos boletos.')
 
 
 if __name__ == '__main__':

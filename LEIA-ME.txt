@@ -26,15 +26,12 @@ em dominios.txt, um domínio por linha. Não inclua encurtadores genéricos.
 
 PDFs com texto têm leitura automática. Para tentar ler também NFs digitalizadas,
 instale o Tesseract OCR com idioma inglês e tesseract.exe disponível no PATH.
-Confira sempre os dados sugeridos. Valores que não puderem ser lidos podem
-ser preenchidos na tela. O rateio usa as fórmulas da aba Totvs do modelo fornecido.
+O rateio usa as fórmulas da aba Totvs do modelo fornecido.
 
 UPLOAD MANUAL
-Envie a nota e um ou mais boletos em PDF. Confira os campos sugeridos e
-complete os que estiverem vazios. Cada boleto tem seu vencimento e valor.
-Marque a conferência e clique em Vincular e incluir no lote. Baixe o rateio
-em Excel ou o PDF com a nota, os boletos e o rateio. Para utilizar um rateio
-preenchido externamente, abra a opção correspondente antes da conferência.
+Envie a NF e os boletos em PDF. O aplicativo gera o rateio assim que identifica
+os dados e disponibiliza o Excel e o PDF consolidado no lote. Quando faltar
+alguma informação, a tela indica qual documento precisa de uma cópia legível.
 A geração de PDF a partir do Excel requer Excel no Windows ou LibreOffice
 Calc no Linux (incluído nas dependências para Streamlit Cloud).
 

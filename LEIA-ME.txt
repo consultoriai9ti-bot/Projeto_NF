@@ -29,13 +29,13 @@ instale o Tesseract OCR com idioma inglês e tesseract.exe disponível no PATH.
 O rateio usa as fórmulas da aba Totvs do modelo fornecido.
 
 UPLOAD MANUAL
-Envie a NF e os boletos em PDF. O aplicativo gera o rateio assim que identifica
-os dados e disponibiliza o Excel e o PDF consolidado no lote. Quando faltar
+Selecione Rateio ADM, Rateio TOTVS RM ou Rateio TAE e envie a NF e os boletos em PDF. O aplicativo gera o rateio assim que identifica
+os dados e disponibiliza o PDF consolidado no lote. Quando faltar
 alguma informação, a tela indica qual documento precisa de uma cópia legível.
 A geração de PDF a partir do Excel requer Excel no Windows ou LibreOffice
 Calc no Linux (incluído nas dependências para Streamlit Cloud).
 
 SAÍDA
-Baixe o PDF de cada nota, o e-mail .eml com o lote, ou abra um rascunho
+Baixe o PDF de cada nota ou abra um rascunho
 no Outlook. Preencha o destinatário e revise antes do envio. Os documentos
 ficam na subpasta dados. Remover uma NF do lote exclui sua cópia consolidada.

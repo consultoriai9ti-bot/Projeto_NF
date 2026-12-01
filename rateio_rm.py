@@ -20,7 +20,11 @@ DATA = r'\d{2}/\d{2}/\d{4}'
 DATA_BOLETO = r'\d{2}/\d{2}/(?:\d{4}|\d{2})'
 VALOR = r'(?:(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}|\d+\.\d{2})'
 NUMERO = r'\d{1,24}'
-MODELO = Path(__file__).with_name('modelo_rateio.xlsx')
+MODELOS = {
+    'Rateio ADM': ('modelo_adm.xlsx', 'Geral Usuários'),
+    'Rateio TOTVS RM': ('modelo_rateio.xlsx', 'Totvs'),
+    'Rateio TAE': ('modelo_tae.xlsx', 'Totvs'),
+}
 
 
 def leitura(pdf, forcar_ocr=False):
@@ -98,9 +102,10 @@ def dados_boleto(texto):
             campo(texto,[r'valor (?:do )?(?:documento|titulo)', r'valor (?:do )?boleto', r'valor cobrado'], VALOR))
 
 
-def planilha(nota, parcelas):
-    wb = load_workbook(MODELO)
-    aba = wb['Totvs']
+def planilha(nota, parcelas, tipo_rateio='Rateio TOTVS RM'):
+    arquivo, nome_aba = MODELOS[tipo_rateio]
+    wb = load_workbook(Path(__file__).with_name(arquivo))
+    aba = wb[nome_aba]
     aba['B9'] = nota['numero']
     aba['B10'] = datetime.strptime(nota['emissao'], '%d/%m/%Y')
     aba['B10'].number_format = 'dd/mm/yyyy'
@@ -108,14 +113,7 @@ def planilha(nota, parcelas):
     for linha in (10, *range(14,30)):
         aba[f'E{linha}'].number_format = '[$R$-416] #,##0.00'
     aba['A38'].number_format = 'dd/mm/yyyy'
-    extras = max(0, len(parcelas)-3)
-    if extras:
-        aba.insert_rows(36, extras)
-    for i, (vencimento, valor) in enumerate(parcelas, 1):
-        linha = 32+i
-        aba.merge_cells(start_row=linha, start_column=1, end_row=linha, end_column=5)
-        aba.cell(linha, 1, f'Boleto {i} | Vencimento: {vencimento} | Valor: R$ {valor}')
-    aba.print_area = f'A1:E{38+extras}'
+    aba.print_area = 'A1:E39'
     aba.sheet_properties.pageSetUpPr.fitToPage = True
     aba.page_setup.fitToWidth = 1
     aba.page_setup.fitToHeight = 0

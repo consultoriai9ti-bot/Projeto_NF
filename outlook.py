@@ -32,6 +32,6 @@ def rascunho(notas):
         mail=Dispatch('Outlook.Application').CreateItem(0)
         mail.Subject=ASSUNTO
         mail.HTMLBody=quadro(notas)
-        for n in notas: mail.Attachments.Add(str(LOTE/n['numero']/'documento.pdf'),1,1,'NF_'+n['numero']+'.pdf')
+        for n in notas: mail.Attachments.Add(str(LOTE/n['numero']/n.get('versao', '')/'documento.pdf'),1,1,'NF_'+n['numero']+'.pdf')
         mail.Display()
     finally: pythoncom.CoUninitialize()

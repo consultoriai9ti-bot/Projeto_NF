@@ -1,4 +1,5 @@
-from rateio_rm import leitura, dados_nf, dados_boleto, planilha
+from rateio_rm import MODELOS, leitura, dados_nf, dados_boleto, planilha
+from base64 import b64encode
 from datetime import datetime
 from decimal import Decimal
 from email.message import EmailMessage
@@ -112,7 +113,7 @@ def eml(notas):
     m.set_content('Seguem as notas fiscais TOTVS, com boletos e rateios.')
     m.add_alternative(quadro(notas), subtype='html')
     for n in notas:
-        p = LOTE/n['numero']/'documento.pdf'
+        p = LOTE/n['numero']/n.get('versao', '')/'documento.pdf'
         m.add_attachment(p.read_bytes(), maintype='application', subtype='pdf', filename=f"NF_{n['numero']}.pdf")
     return m.as_bytes()
 
@@ -324,10 +325,38 @@ def incluir(n,pdf,xlsx=None):
 
 
 
+def cabecalho_fiscal():
+    logo = b64encode((ROOT / 'ellenco_logo.svg').read_bytes()).decode('ascii')
+    st.markdown(f"""
+<style>
+.ellenco-fiscal {{
+    display: flex; align-items: stretch; overflow: hidden;
+    background: #2a3f6c; border: 1px solid #2a3f6c;
+    border-bottom: 4px solid #c73536; border-radius: 10px;
+    margin-bottom: .7rem;
+}}
+.ellenco-marca {{
+    display: grid; place-items: center; flex: 0 0 auto;
+    background: #fff; padding: 1.1rem clamp(.8rem, 3vw, 2.4rem);
+}}
+.ellenco-marca img {{ display: block; width: clamp(88px, 15vw, 170px); height: auto; }}
+.ellenco-fiscal h1 {{
+    align-self: center; color: white; margin: 0; letter-spacing: -.025em;
+    padding: 1rem clamp(.75rem, 3vw, 2.5rem);
+    font-size: clamp(1.25rem, 3vw, 2.25rem); line-height: 1.15;
+}}
+</style>
+<header class="ellenco-fiscal">
+<div class="ellenco-marca"><img src="data:image/svg+xml;base64,{logo}" alt="Grupo Ellenco"></div>
+<h1>Notas fiscais TOTVS</h1>
+</header>
+""", unsafe_allow_html=True)
+
+
 def main():
     global FILA, LOTE
     st.set_page_config(page_title='Ellenco | Fiscal TOTVS', page_icon='📄', layout='wide')
-    st.title('Notas fiscais TOTVS')
+    cabecalho_fiscal()
     if sys.platform != 'win32':
         if '_pasta_fiscal' not in st.session_state:
             st.session_state['_pasta_fiscal'] = tempfile.TemporaryDirectory(prefix='fiscal_')
@@ -336,6 +365,7 @@ def main():
         st.caption('Os documentos ficam nesta sessão. Baixe o lote antes de fechar a página.')
     LOTE.mkdir(parents=True, exist_ok=True)
     FILA.mkdir(parents=True, exist_ok=True)
+    tipo_rateio = st.radio('Tipo de rateio', list(MODELOS), index=1, horizontal=True)
     modo=st.radio('Origem dos documentos',['Upload manual','E-mail da TOTVS'],horizontal=True)
     nf=None
     boletos=[]
@@ -367,7 +397,7 @@ def main():
             for aviso in meta['avisos']: st.warning(aviso)
             g=meta['arquivos']
             nomes=g['nf']+g['boleto']+g['outro']
-            if (pasta/'previa.pdf').exists(): st.download_button('Baixar prévia automática para conferência',(pasta/'previa.pdf').read_bytes(),'Previa_TOTVS.pdf')
+            if tipo_rateio == 'Rateio TOTVS RM' and (pasta/'previa.pdf').exists(): st.download_button('Baixar prévia automática para conferência',(pasta/'previa.pdf').read_bytes(),'Previa_TOTVS.pdf')
             escolha=st.selectbox('PDF da NF',['']+nomes,index=1 if g['nf'] else 0,key='n'+pasta.name)
             bs=st.multiselect('PDFs de boleto',nomes,default=g['boleto'],key='b'+pasta.name)
             nf=(pasta/escolha).read_bytes() if escolha else None
@@ -387,6 +417,9 @@ def main():
                 raise ValueError('O mesmo PDF foi selecionado mais de uma vez.')
             alternativo = arquivo_rateio.getvalue() if arquivo_rateio else None
             chave = sha256(b''.join(sha256(doc).digest() for doc in [*documentos, alternativo or b''])).hexdigest()
+            origem_docs = chave
+            selecionado = 'Rateio anexado' if alternativo else tipo_rateio
+            chave = sha256((origem_docs + selecionado).encode()).hexdigest()
             if chave != st.session_state.get('removido'):
                 sessao = st.session_state.setdefault('chave_leitura', uuid4().hex)
                 num, emi, v = sugestoes_sessao(sessao, nf, corpo=body)
@@ -406,14 +439,14 @@ def main():
                 if faltam:
                     raise ValueError('A leitura automática não identificou: '+', '.join(faltam)+'. Envie o PDF original ou uma cópia mais legível.')
                 registro = LOTE/num/'nota.json'
-                if registro.exists():
-                    existente = json.loads(registro.read_text(encoding='utf8'))
-                    if existente.get('origem') != chave:
-                        st.warning(f'A NF {num} já está no lote com outros documentos. Para usar os PDFs selecionados, remova a versão anterior abaixo.')
-                else:
+                existente = json.loads(registro.read_text(encoding='utf8')) if registro.exists() else {}
+                mesma_origem = existente.get('documentos', existente.get('origem')) == origem_docs
+                if existente and not mesma_origem:
+                    st.warning(f'A NF {num} já está no lote com outros documentos. Para substituir, remova a versão anterior abaixo.')
+                elif existente.get('origem') != chave:
                     with st.spinner('Gerando o rateio e reunindo os documentos…'):
                         valor = valor_decimal(v) if v else None
-                        nota = dict(numero=num, emissao=emi, obs='RM - Suporte e Manutenção',
+                        nota = dict(numero=num, emissao=emi, obs=selecionado, tipo_rateio=selecionado, documentos=origem_docs,
                                     vencimento=', '.join(d for d, _ in parcelas if d),
                                     total=moeda(valor) if valor else '', origem=chave)
                         xlsx = None
@@ -425,9 +458,21 @@ def main():
                             for data, quantia in parcelas:
                                 datetime.strptime(data, '%d/%m/%Y')
                                 valor_decimal(quantia)
-                            xlsx = planilha(dict(nota, valor=valor), parcelas)
+                            xlsx = planilha(dict(nota, valor=valor), parcelas, tipo_rateio)
                             complemento = excel_pdf(xlsx)
-                        incluir(nota, unir([*documentos, complemento]), xlsx)
+                        pdf = unir([*documentos, complemento])
+                        if existente:
+                            # Publica o novo par de arquivos antes de apontar o lote para ele.
+                            pasta_nota = registro.parent
+                            nota['versao'] = chave
+                            pasta_versao = pasta_nota/chave
+                            pasta_versao.mkdir(exist_ok=True)
+                            atomico(pasta_versao/'documento.pdf', pdf)
+                            if xlsx:
+                                atomico(pasta_versao/'rateio.xlsx', xlsx)
+                            atomico(registro, json.dumps(nota).encode())
+                        else:
+                            incluir(nota, pdf, xlsx)
                     st.success(f'Rateio da NF {num} disponível no lote.')
         except Exception as exc:
             st.error(str(exc))
@@ -440,16 +485,15 @@ def main():
     if notas:
         for n in notas:
             a,b=st.columns([4,1])
-            p=LOTE/n['numero']
+            pasta_nota = LOTE/n['numero']
+            p = pasta_nota/n.get('versao', '')
+            a.caption(n.get('tipo_rateio', 'Rateio TOTVS RM'))
             a.download_button('Baixar NF '+n['numero']+' com boleto e rateio',(p/'documento.pdf').read_bytes(),'NF_'+n['numero']+'.pdf','application/pdf')
-            if (p/'rateio.xlsx').exists():
-                a.download_button('Baixar rateio em Excel da NF '+n['numero'],(p/'rateio.xlsx').read_bytes(),'Rateio_NF_'+n['numero']+'.xlsx')
             if b.button('Remover',key='del'+n['numero']):
                 if chave and n.get('origem') == chave:
                     st.session_state['removido'] = chave
-                shutil.rmtree(p)
+                shutil.rmtree(pasta_nota)
                 st.rerun()
-        st.download_button('Baixar e-mail do lote (.eml)',eml(notas),'Envio_Fiscal_TOTVS.eml','message/rfc822')
         if sys.platform == 'win32' and st.button('Abrir rascunho no Outlook'):
             try:
                 from outlook import rascunho

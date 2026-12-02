@@ -1,4 +1,5 @@
 from base64 import b64encode
+from copy import copy
 from datetime import datetime
 from decimal import Decimal
 from email.message import EmailMessage
@@ -155,6 +156,15 @@ def planilha(nota, parcelas, tipo_rateio='Rateio TOTVS RM'):
     for linha in (10, *range(14,30)):
         aba[f'E{linha}'].number_format = '[$R$-416] #,##0.00'
     aba['A38'].number_format = 'dd/mm/yyyy'
+    for linha in (12, *range(14, 29)):
+        for coluna in ('A', 'B'):
+            celula = aba[f'{coluna}{linha}']
+            fonte = copy(celula.font)
+            fonte.sz = 8
+            celula.font = fonte
+            alinhamento = copy(celula.alignment)
+            alinhamento.shrinkToFit = True
+            celula.alignment = alinhamento
     aba.print_area = 'A1:E39'
     aba.sheet_properties.pageSetUpPr.fitToPage = True
     aba.page_setup.fitToWidth = 1

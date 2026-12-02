@@ -146,6 +146,7 @@ def planilha(nota, parcelas, tipo_rateio='Rateio TOTVS RM'):
     arquivo, nome_aba = MODELOS[tipo_rateio]
     wb = load_workbook(Path(__file__).with_name(arquivo))
     aba = wb[nome_aba]
+    aba['B29'] = 'Total EC'
     if nota.get('fornecedor'):
         aba['B8'] = nota['fornecedor']
         aba['B8'].data_type = 's'

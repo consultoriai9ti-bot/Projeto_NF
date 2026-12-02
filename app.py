@@ -109,10 +109,10 @@ def campo(texto, rotulos, formato):
 
 
 def dados_nf(texto, corpo=''):
-    numero = campo(texto, [r'numero\s+(?:da\s+)?(?:nf(?:s-?e|e)?|nota(?: fiscal)?)\b',
+    numero = campo(texto, [r'(?:numero|n[º°.]|nro\.?)\s*(?:da\s+)?fatura\b', r'\bfatura\s*(?:n(?:umero|ro\.?|[º°.])\s*)?', r'numero\s+(?:da\s+)?(?:nf(?:s-?e|e)?|nota(?: fiscal)?)\b',
                             r'\b(?:nf(?:s?-?e)?|nota fiscal(?: eletronica)?)\s*(?:n[º°.]|numero|nro\.?)?', r'\bnumero\b'], NUMERO)
     emissao = campo(texto, [r'data e hora da emissao da nfs-?e', r'data (?:e (?:hora|horario) )?(?:da?e? )?emissao(?: da (?:nfs-e|nota))?', r'\bemissao\b'], DATA)
-    valor = campo(texto, [r'valor da operacao\s*/\s*servicos?', r'valor total da (?:nota(?: fiscal)?|nf(?:s?-?e)?)',
+    valor = campo(texto, [r'(?:valor\s+(?:total\s+)?(?:da\s+)?fatura|total\s+da\s+fatura)\b', r'valor da operacao\s*/\s*servicos?', r'valor total da (?:nota(?: fiscal)?|nf(?:s?-?e)?)',
                           r'valor (?:total )?da nfs-?e', r'valor (?:bruto )?do servico', r'total (?:da nota|dos servicos)', r'valor da operacao\s*/\s*servico(?:s)?', r'valor (?:total )?dos servicos', r'\bvalor total\b'], VALOR)
     return (numero or campo(corpo,[r'nota fiscal eletronica.{0,40}?numero'], NUMERO),
             emissao or campo(corpo,[r'emissao em'], DATA), valor)
@@ -122,14 +122,32 @@ def dados_boleto(texto):
     data = campo(texto,[r'(?:data (?:de |do )?)?vencimento\b'], DATA_BOLETO)
     if len(data) == 8:
         data = datetime.strptime(data, '%d/%m/%y').strftime('%d/%m/%Y')
-    return (data,
-            campo(texto,[r'valor (?:do )?(?:documento|titulo)', r'valor (?:do )?boleto', r'valor cobrado'], VALOR))
+    valor = campo(texto, [r'valor (?:do )?(?:documento|titulo)', r'valor (?:do )?boleto', r'valor cobrado'], VALOR)
+    if not valor:
+        # O resumo do Asaas mostra valor nominal e multa em colunas vizinhas.
+        resumo = re.search(r'(?im)^\s*vencimento[ \t]+valor[ \t]+apos o vencimento\s*'
+                           + DATA_BOLETO + r'[ \t]+r\$\s*(' + VALOR + r')(?=\s|$)', normalizar(texto))
+        if resumo:
+            valor = resumo[1]
+    return data, valor
+
+
+def fornecedor_nf(texto):
+    secao = re.search(r'prestador\s*/\s*fornecedor(.*?)(?:tomador\s*/|$)', texto, re.I | re.S)
+    if secao:
+        nome = re.search(r'nome\s*/\s*nome empresarial[^\n]*\n[ \t]*([^\n]+)', secao[1], re.I)
+        if nome:
+            return re.split(r'\s{2,}', nome[1].strip())[0]
+    return ''
 
 
 def planilha(nota, parcelas, tipo_rateio='Rateio TOTVS RM'):
     arquivo, nome_aba = MODELOS[tipo_rateio]
     wb = load_workbook(Path(__file__).with_name(arquivo))
     aba = wb[nome_aba]
+    if nota.get('fornecedor'):
+        aba['B8'] = nota['fornecedor']
+        aba['B8'].data_type = 's'
     aba['B9'] = nota['numero']
     aba['B10'] = datetime.strptime(nota['emissao'], '%d/%m/%Y')
     aba['B10'].number_format = 'dd/mm/yyyy'
@@ -338,7 +356,7 @@ def importar_dados(uid, remetente, assunto, html, anexos):
         nf=(pasta/grupos['nf'][0]).read_bytes()
         num,emi,v=sugestoes(body,nf)
         if num and emi and v:
-            n=dict(numero=num,emissao=emi,valor=valor_decimal(v))
+            n=dict(numero=num,emissao=emi,valor=valor_decimal(v),fornecedor=fornecedor_nf(texto(nf)))
             docs = [(pasta/p).read_bytes() for p in grupos['boleto']]
             parcelas = [dados_boleto(leitura(doc)) for doc in docs]
             if all(venc and val for venc, val in parcelas):
@@ -488,8 +506,8 @@ def main():
     if modo=='Upload manual':
         st.subheader('Vincular documentos')
         a,b,c=st.columns(3)
-        f=a.file_uploader('1. Nota fiscal',type='pdf')
-        bs=b.file_uploader('2. Boleto(s), na ordem desejada',type='pdf',accept_multiple_files=True)
+        f=a.file_uploader('1. NF ou fatura (com ou sem boleto no mesmo PDF)',type='pdf')
+        bs=b.file_uploader('2. Boletos em arquivos separados',type='pdf',accept_multiple_files=True)
         with c.expander('Usar um rateio já preenchido (opcional)'):
             arquivo_rateio=st.file_uploader('Rateio alternativo',type=['pdf','xlsx'])
         nf=f.getvalue() if f else None
@@ -523,8 +541,11 @@ def main():
                 boletos.extend(x.getvalue() for x in extras)
         else: st.info('Importe um arquivo .msg ou selecione Upload manual.')
 
+    gerar_unico = False
+    if nf and not boletos:
+        gerar_unico = st.button('Gerar rateio com boleto no mesmo PDF', type='primary')
     chave = None
-    if nf and boletos:
+    if nf and (boletos or gerar_unico):
         try:
             documentos = [nf, *boletos]
             if len(set(documentos)) != len(documentos):
@@ -538,18 +559,17 @@ def main():
                 sessao = st.session_state.setdefault('chave_leitura', uuid4().hex)
                 num, emi, v = sugestoes_sessao(sessao, nf, corpo=body)
                 parcelas = [sugestoes_sessao(sessao, doc, boleto=True) for doc in boletos]
+                if gerar_unico:
+                    vencimento, valor_boleto = sugestoes_sessao(sessao, nf, boleto=True)
+                    if vencimento or valor_boleto:
+                        parcelas.append((vencimento, valor_boleto))
                 faltam = []
                 if not re.fullmatch(r'\d{1,24}', num):
-                    faltam.append('número da NF')
+                    faltam.append('número da NF ou fatura')
                 if not alternativo:
-                    for nome, dado in [('emissão da NF', emi), ('valor total da NF', v)]:
+                    for nome, dado in [('emissão da NF ou fatura', emi), ('valor total da NF ou fatura', v)]:
                         if not dado:
                             faltam.append(nome)
-                    for i, (data, quantia) in enumerate(parcelas, 1):
-                        if not data:
-                            faltam.append(f'vencimento do boleto {i}')
-                        if not quantia:
-                            faltam.append(f'valor do boleto {i}')
                 if faltam:
                     raise ValueError('A leitura automática não identificou: '+', '.join(faltam)+'. Envie o PDF original ou uma cópia mais legível.')
                 registro = LOTE/num/'nota.json'
@@ -569,9 +589,7 @@ def main():
                                 raise ValueError('O rateio alternativo é igual à NF ou ao boleto.')
                             complemento = excel_pdf(alternativo) if arquivo_rateio.name.lower().endswith('.xlsx') else alternativo
                         else:
-                            for data, quantia in parcelas:
-                                datetime.strptime(data, '%d/%m/%Y')
-                                valor_decimal(quantia)
+                            nota['fornecedor'] = fornecedor_nf(texto(nf))
                             xlsx = planilha(dict(nota, valor=valor), parcelas, tipo_rateio)
                             complemento = excel_pdf(xlsx)
                         pdf = unir([*documentos, complemento])
